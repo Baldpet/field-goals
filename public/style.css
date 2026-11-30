@@ -79,6 +79,10 @@ select, input {
 
 .averages { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .averages-title { margin: 0 0 6px; font-size: 12px; color: var(--muted); }
+.averages table + .averages-title { margin-top: 12px; }
+.averages-note { margin: 6px 0 0; font-size: 11px; color: var(--muted); }
+.averages .averages-note + .averages-title { margin-top: 12px; }
+.averages td small { color: var(--muted); font-weight: 400; }
 .averages table { border: 0; border-radius: 0; background: transparent; font-size: 13px; }
 .averages th, .averages td { padding: 4px 6px; cursor: default; }
 .averages table thead th, .averages table td { text-align: right; }
