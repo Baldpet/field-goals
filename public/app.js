@@ -89,15 +89,16 @@ function lambda(team, opp) {
 function averagesPanel(g) {
   const neutral = g.location === "Neutral";
 
-  // Home/Away splits are shown for reference; λ uses the highlighted "All" column.
+  // Highlight the split each team plays in this game (home/away, or "All" at a
+  // neutral site) for reference. λ itself always uses the "All" column.
   const statTable = (field, title) => {
     const row = (team, side) => {
       const t = state.averages[team] ?? {};
       return `<tr>
         <th scope="row">${esc(team)} <small>${neutral ? "" : side}</small></th>
-        ${avgCell(t.home, field, false)}
-        ${avgCell(t.away, field, false)}
-        ${avgCell(t.all, field, true)}
+        ${avgCell(t.home, field, !neutral && side === "home")}
+        ${avgCell(t.away, field, !neutral && side === "away")}
+        ${avgCell(t.all, field, neutral)}
       </tr>`;
     };
     return `<p class="averages-title">${title}</p>
