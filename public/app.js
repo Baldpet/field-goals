@@ -78,40 +78,26 @@ function avgCell(bucket, field, highlight) {
   return `<td class="${cls}" title="${title}">${avg.toFixed(2)}</td>`;
 }
 
-// Expected FG made for `team` against `opp`:
-// λ = (team's FG made avg + opponent's FG conceded avg) / 2,
-// using the home/away split each side plays in this game ("all" at neutral sites),
-// falling back to the "all" split when a team has no games in that split yet.
-function splitAvg(team, split, field) {
-  const t = state.averages[team];
-  const avg = perGame(t?.[split], field);
-  if (avg !== null || split === "all") return { avg, fallback: false };
-  const all = perGame(t?.all, field);
-  return { avg: all, fallback: all !== null };
-}
-
-function lambda(team, teamSplit, opp, oppSplit) {
-  const made = splitAvg(team, teamSplit, "made");
-  const conc = splitAvg(opp, oppSplit, "conc");
-  return {
-    made,
-    conc,
-    lambda: made.avg === null || conc.avg === null ? null : (made.avg + conc.avg) / 2,
-  };
+// Expected FG made for `team` against `opp`, using all games (home, away and neutral):
+// λ = (team's FG made avg + opponent's FG conceded avg) / 2.
+function lambda(team, opp) {
+  const made = perGame(state.averages[team]?.all, "made");
+  const conc = perGame(state.averages[opp]?.all, "conc");
+  return { made, conc, lambda: made === null || conc === null ? null : (made + conc) / 2 };
 }
 
 function averagesPanel(g) {
   const neutral = g.location === "Neutral";
-  const splitFor = (side) => (neutral ? "all" : side);
 
+  // Home/Away splits are shown for reference; λ uses the highlighted "All" column.
   const statTable = (field, title) => {
     const row = (team, side) => {
       const t = state.averages[team] ?? {};
       return `<tr>
         <th scope="row">${esc(team)} <small>${neutral ? "" : side}</small></th>
-        ${avgCell(t.home, field, !neutral && side === "home")}
-        ${avgCell(t.away, field, !neutral && side === "away")}
-        ${avgCell(t.all, field, neutral)}
+        ${avgCell(t.home, field, false)}
+        ${avgCell(t.away, field, false)}
+        ${avgCell(t.all, field, true)}
       </tr>`;
     };
     return `<p class="averages-title">${title}</p>
@@ -122,37 +108,35 @@ function averagesPanel(g) {
   };
 
   const fmt = (v) => (v === null ? "–" : v.toFixed(2));
-  // Values that fell back to the "all" split get an asterisk and a tooltip.
-  const cell = ({ avg, fallback }, split) =>
-    fallback
-      ? `<td title="No ${split} games yet; using all games">${fmt(avg)}*</td>`
-      : `<td>${fmt(avg)}</td>`;
   const sides = [
-    { team: g.away_team, opp: g.home_team, l: lambda(g.away_team, splitFor("away"), g.home_team, splitFor("home")) },
-    { team: g.home_team, opp: g.away_team, l: lambda(g.home_team, splitFor("home"), g.away_team, splitFor("away")) },
+    { team: g.away_team, opp: g.home_team, l: lambda(g.away_team, g.home_team) },
+    { team: g.home_team, opp: g.away_team, l: lambda(g.home_team, g.away_team) },
   ];
-  const anyFallback = sides.some(({ l }) => l.made.fallback || l.conc.fallback);
   const lambdaRows = sides
-    .map(({ team, opp, l }, i) => {
-      const [side, oppSide] = i === 0 ? ["away", "home"] : ["home", "away"];
-      return `<tr>
+    .map(
+      ({ team, opp, l }) => `<tr>
         <th scope="row">${esc(team)} <small>vs ${esc(opp)}</small></th>
-        ${cell(l.made, splitFor(side))}
-        ${cell(l.conc, splitFor(oppSide))}
+        <td>${fmt(l.made)}</td>
+        <td>${fmt(l.conc)}</td>
         <td class="hl">${fmt(l.lambda)}</td>
-      </tr>`;
-    })
+      </tr>`
+    )
     .join("");
+  const totalLambda = sides.every(({ l }) => l.lambda !== null) ? sides[0].l.lambda + sides[1].l.lambda : null;
+  const totalRow = `<tr class="total">
+      <th scope="row">Total <small>match</small></th>
+      <td></td><td></td>
+      <td class="hl" title="λ ${esc(g.away_team)} + λ ${esc(g.home_team)}">${fmt(totalLambda)}</td>
+    </tr>`;
 
   return `<div class="averages">
     ${statTable("made", `FG made per game, this season${neutral ? " · neutral site" : ""}`)}
     ${statTable("conc", "FG conceded per game")}
-    <p class="averages-title">Expected FG made (λ) = (FG made + opp. FG conceded) / 2</p>
+    <p class="averages-title">Expected FG made (λ) = (FG made + opp. FG conceded) / 2, all games</p>
     <table>
       <thead><tr><th></th><th>Made</th><th>Opp. conc.</th><th>λ</th></tr></thead>
-      <tbody>${lambdaRows}</tbody>
+      <tbody>${lambdaRows}${totalRow}</tbody>
     </table>
-    ${anyFallback ? `<p class="averages-note">* No home/away games yet in that split; using all games.</p>` : ""}
     ${modelOddsTable(sides)}
   </div>`;
 }
@@ -178,37 +162,54 @@ function nearestLine(lam) {
   return Math.max(0, Math.ceil(lam - 1)) + 0.5;
 }
 
+// Fair (no-margin) decimal odds = 1 / P, from the unrounded probability.
 function fairOdds(p) {
   if (p <= 0) return "–";
   const odds = 1 / p;
-  return odds >= 100 ? "100+" : odds >= 10 ? odds.toFixed(1) : odds.toFixed(2);
+  return odds >= 1000 ? "999+" : odds.toFixed(2);
 }
 
-// Over lines from the lower of the two teams' nearest-to-λ lines up to MAX_LINE.
-// Each team's nearest line is highlighted; lines below a team's nearest are left blank.
-function modelOddsTable(sides) {
-  const usable = sides.filter(({ l }) => l.lambda !== null);
-  if (!usable.length) return "";
-  const nearest = sides.map(({ l }) => (l.lambda === null ? null : Math.min(nearestLine(l.lambda), MAX_LINE)));
-  const start = Math.min(...nearest.filter((n) => n !== null));
+const TEAM_LINES = [0.5, 1.5, 2.5, 3.5, 4.5];
+const TOTAL_LINES = [3.5, 4.5, 5.5];
 
-  const rows = [];
-  for (let line = start; line <= MAX_LINE; line++) {
-    const cells = sides
-      .map(({ l }, i) => {
-        if (l.lambda === null || line < nearest[i]) return `<td></td>`;
-        const p = poissonOver(l.lambda, line);
-        return `<td class="${line === nearest[i] ? "hl" : ""}" title="${(p * 100).toFixed(1)}% chance of ${Math.ceil(line)}+ FG made">${fairOdds(p)} <small>${Math.round(p * 100)}%</small></td>`;
-      })
-      .join("");
-    rows.push(`<tr><th scope="row">Over ${line}</th>${cells}</tr>`);
-  }
-
-  return `<p class="averages-title">Model odds: over FG made, Poisson(λ), fair price with no margin</p>
+// Over table: one row per line, one column per λ. Each cell shows fair odds and
+// the over %. Near-certain prices (≥ 99.5%, i.e. odds that round to 1.00) are left out,
+// and rows with nothing left are dropped. The line nearest each λ is highlighted.
+function overTable(title, columns, lines) {
+  const rows = lines
+    .map((line) => {
+      const cells = columns.map(({ lam }) => {
+        if (lam === null) return null;
+        const p = poissonOver(lam, line);
+        if (p >= 0.995) return null;
+        const cls = line === nearestLine(lam) ? "hl" : "";
+        return `<td class="${cls}" title="${(p * 100).toFixed(1)}% chance of ${Math.ceil(line)}+">${fairOdds(p)} <small>${(p * 100).toFixed(1)}%</small></td>`;
+      });
+      if (cells.every((c) => c === null)) return "";
+      return `<tr><th scope="row">Over ${line}</th>${cells.map((c) => c ?? "<td></td>").join("")}</tr>`;
+    })
+    .join("");
+  if (!rows) return "";
+  return `<p class="averages-title">${title}</p>
     <table class="model-odds">
-      <thead><tr><th></th>${sides.map(({ team }) => `<th>${esc(team)}</th>`).join("")}</tr></thead>
-      <tbody>${rows.join("")}</tbody>
+      <thead><tr><th></th>${columns.map(({ label }) => `<th>${label}</th>`).join("")}</tr></thead>
+      <tbody>${rows}</tbody>
     </table>`;
+}
+
+// Per team: over 0.5 → 4.5. Match total: λ total = λ away + λ home, over 3.5 / 4.5 / 5.5.
+function modelOddsTable(sides) {
+  if (sides.every(({ l }) => l.lambda === null)) return "";
+  const teamCols = sides.map(({ team, l }) => ({ label: esc(team), lam: l.lambda }));
+  const parts = [overTable("Model odds · FG made per team", teamCols, TEAM_LINES)];
+  if (sides.every(({ l }) => l.lambda !== null)) {
+    const total = sides[0].l.lambda + sides[1].l.lambda;
+    parts.push(
+      overTable(`Model odds · total match FG (λ ${total.toFixed(2)})`, [{ label: "Total", lam: total }], TOTAL_LINES)
+    );
+  }
+  return `${parts.join("")}
+    <p class="averages-note">Poisson(λ), fair decimal odds with no margin (1 ÷ P). Highlighted: line nearest λ.</p>`;
 }
 
 const esc = (s) =>
@@ -366,18 +367,71 @@ function renderKickers() {
   );
 }
 
+/* ---------- Teams view: FG made per team per week ---------- */
+
+function renderTeams() {
+  const { games } = state.data;
+  const weeks = [...new Set(games.map(weekKey))];
+  const teams = state.team
+    ? [state.team]
+    : [...new Set(games.flatMap((g) => [g.home_team, g.away_team]))].sort();
+
+  // cells[team][week] = { opp, at, made, att } for games with play-by-play.
+  const cells = {};
+  for (const g of games) {
+    for (const [team, opp, at] of [[g.home_team, g.away_team, "vs"], [g.away_team, g.home_team, "@"]]) {
+      const kicks = g.field_goals.filter((k) => k.team === team);
+      (cells[team] ??= {})[weekKey(g)] = {
+        opp,
+        at,
+        played: g.has_pbp,
+        made: kicks.filter((k) => k.result === "made").length,
+        att: kicks.length,
+      };
+    }
+  }
+
+  const shortWeek = (w) => (w.startsWith("W") ? w.slice(1) : w);
+  const head = `<th>Team</th>${weeks.map((w) => `<th title="${weekLabel(w)}">${shortWeek(w)}</th>`).join("")}<th>Total</th><th>Avg</th>`;
+
+  const body = teams
+    .map((team) => {
+      let total = 0, played = 0;
+      const tds = weeks
+        .map((w) => {
+          const c = cells[team]?.[w];
+          if (!c) {
+            // No game this week: a bye during the regular season, otherwise not in that round.
+            return w.startsWith("W") ? `<td class="bye" title="Bye">BYE</td>` : `<td class="bye"></td>`;
+          }
+          if (!c.played) return `<td class="upcoming" title="${c.at} ${esc(c.opp)} (not played yet)"></td>`;
+          total += c.made;
+          played++;
+          const heat = Math.min(c.made, 5) * 9; // background intensity by FG made
+          return `<td class="fg" style="--heat:${heat}%" title="${c.at} ${esc(c.opp)}: ${c.made}/${c.att} FG">${c.made}</td>`;
+        })
+        .join("");
+      return `<tr><th scope="row">${esc(team)}</th>${tds}<td class="sum">${total}</td><td class="sum">${played ? (total / played).toFixed(2) : "–"}</td></tr>`;
+    })
+    .join("");
+
+  $("#teams-view").innerHTML = `<div class="table-scroll"><table class="team-weeks">
+    <thead><tr>${head}</tr></thead><tbody>${body}</tbody>
+  </table></div>`;
+}
+
 /* ---------- Wiring ---------- */
 
+const VIEWS = { schedule: renderSchedule, kickers: renderKickers, teams: renderTeams };
+
 function render() {
-  const isSchedule = state.view === "schedule";
-  $("#schedule-view").hidden = !isSchedule;
-  $("#kickers-view").hidden = isSchedule;
-  $("#week-filter").hidden = !isSchedule;
-  $("#min-att-filter").hidden = isSchedule;
+  for (const v of Object.keys(VIEWS)) $(`#${v}-view`).hidden = v !== state.view;
+  $("#week-filter").hidden = state.view !== "schedule";
+  $("#min-att-filter").hidden = state.view !== "kickers";
   document.querySelectorAll(".tabs button").forEach((b) =>
     b.setAttribute("aria-selected", String(b.dataset.view === state.view))
   );
-  isSchedule ? renderSchedule() : renderKickers();
+  VIEWS[state.view]();
 }
 
 async function init() {
